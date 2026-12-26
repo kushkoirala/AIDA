@@ -1,0 +1,32 @@
+[package]
+title = "AIDA Flight Dynamics"
+version = "0.1.0"
+description = "Autonomous Intent-Driven Aircraft - Expert XC Controller with 6-DOF dynamics"
+category = "simulation"
+keywords = ["flight", "dynamics", "cessna", "aircraft", "simulation", "autonomous"]
+authors = ["Kushal Koirala"]
+repository = "https://github.com/kushkoirala/AIDA"
+
+[dependencies]
+"omni.ui" = {}
+"omni.usd" = {}
+"omni.timeline" = {}
+
+[[python.module]]
+name = "aida.flight"
+
+[settings]
+# Flight dynamics timestep (seconds)
+exts."aida.flight".dt = 0.02
+# Simulation speed multiplier
+exts."aida.flight".sim_speed = 1.0
+# Scene USD to auto-open on startup (empty = use default path)
+exts."aida.flight".scene_usd = ""
+# Aircraft USD prim path (auto-detected if empty)
+exts."aida.flight".aircraft_usd = ""
+# Origin airport ICAO
+exts."aida.flight".origin = "SN65"
+# Destination airport ICAO
+exts."aida.flight".destination = "KHUT"
+# Cruise altitude (feet MSL)
+exts."aida.flight".cruise_altitude_ft = 5500.0
