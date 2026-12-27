@@ -1,0 +1,428 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>AIDA Flight Viewer - SN65 to KHUT</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body { background: #0a0a1a; overflow: hidden; font-family: 'Segoe UI', monospace; }
+  #c { display: block; width: 100vw; height: 100vh; }
+  #hud {
+    position: absolute; top: 16px; left: 16px;
+    background: rgba(0,0,0,0.7); color: #0f0; padding: 12px 16px;
+    border-radius: 8px; font-size: 13px; line-height: 1.6;
+    border: 1px solid rgba(0,255,0,0.2);
+    pointer-events: none; min-width: 260px;
+  }
+  #hud .label { color: #888; }
+  #hud .val { color: #0f0; font-weight: bold; }
+  #hud .title { color: #0af; font-size: 15px; font-weight: bold; margin-bottom: 6px; }
+  #controls {
+    position: absolute; bottom: 16px; left: 50%; transform: translateX(-50%);
+    background: rgba(0,0,0,0.7); color: #ccc; padding: 10px 20px;
+    border-radius: 8px; font-size: 13px; text-align: center;
+    border: 1px solid rgba(255,255,255,0.15);
+  }
+  #controls button {
+    background: #333; color: #fff; border: 1px solid #555; border-radius: 4px;
+    padding: 4px 12px; margin: 0 4px; cursor: pointer; font-size: 13px;
+  }
+  #controls button:hover { background: #555; }
+  #controls button.active { background: #0a6; border-color: #0f0; }
+  #timeline {
+    width: 500px; margin: 8px 0; accent-color: #0af;
+  }
+  #loading {
+    position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%);
+    color: #0af; font-size: 20px;
+  }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="loading">Loading flight data...</div>
+<div id="hud" style="display:none">
+  <div class="title">AIDA Flight Viewer</div>
+  <div><span class="label">Route: </span><span class="val">SN65 -> KHUT</span></div>
+  <div><span class="label">Time: </span><span class="val" id="h-time">0:00</span></div>
+  <div><span class="label">Altitude: </span><span class="val" id="h-alt">0 ft</span></div>
+  <div><span class="label">Speed: </span><span class="val" id="h-spd">0 kts</span></div>
+  <div><span class="label">Heading: </span><span class="val" id="h-hdg">000</span></div>
+  <div><span class="label">Distance: </span><span class="val" id="h-dist">0 nm</span></div>
+  <div><span class="label">Phase: </span><span class="val" id="h-phase">--</span></div>
+  <div style="margin-top:6px"><span class="label">Camera: </span><span class="val" id="h-cam">Chase</span></div>
+</div>
+<div id="controls" style="display:none">
+  <button id="btn-play" class="active" onclick="togglePlay()">Play</button>
+  <button onclick="setSpeed(1)">1x</button>
+  <button onclick="setSpeed(4)" class="active">4x</button>
+  <button onclick="setSpeed(16)">16x</button>
+  <button onclick="setSpeed(64)">64x</button>
+  <span style="margin-left:12px">|</span>
+  <button onclick="setCamera('chase')" id="btn-chase" class="active">Chase</button>
+  <button onclick="setCamera('tower')" id="btn-tower">Tower</button>
+  <button onclick="setCamera('top')" id="btn-top">Top</button>
+  <button onclick="setCamera('free')" id="btn-free">Free</button>
+  <br>
+  <input type="range" id="timeline" min="0" max="1" step="0.001" value="0"
+         oninput="scrub(this.value)">
+  <div id="time-label">0:00 / 29:55</div>
+</div>
+
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
+    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"
+  }
+}
+</script>
+<script type="module">
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+
+let flightData, frames;
+let scene, camera, renderer, controls;
+let aircraft, trail, trailGeo, trailPositions;
+let groundMesh;
+let gltfLoaded = false;
+let playing = true, speed = 4, currentTime = 0, cameraMode = 'chase';
+let prevPos = new THREE.Vector3();
+const FT2M = 0.3048;
+const _euler = new THREE.Euler();
+const _quat = new THREE.Quaternion();
+
+// Destination in USD Y-up meters
+const KHUT = { x: 173228 * FT2M, y: 1542 * FT2M, z: -(-69882) * FT2M };
+const SN65 = { x: 0, y: 1448 * FT2M, z: 0 };
+
+// ---------------------------------------------------------------------------
+// Heading fix helper
+// The bake script used psi (heading from North, CW) directly in a standard
+// ZYX Euler formula that expects a math angle (from East, CCW).  After the
+// Y-up remap the yaw lives on the Y-axis.  To correct:
+//   1. Decompose the baked quaternion into YXZ Euler  (Y = yaw)
+//   2. Replace yaw:  correct_yaw = pi/2 - baked_yaw
+//   3. Recompose
+// This preserves pitch and roll exactly.
+// ---------------------------------------------------------------------------
+function fixQuaternion(qx, qy, qz, qw) {
+  _quat.set(qx, qy, qz, qw);
+  _euler.setFromQuaternion(_quat, 'YXZ');
+  _euler.y = Math.PI / 2 - _euler.y;       // heading fix
+  _quat.setFromEuler(_euler);
+  return _quat;
+}
+
+async function init() {
+  const resp = await fetch('../assets/environments/flight_data.json');
+  flightData = await resp.json();
+  frames = flightData.frames;
+
+  document.getElementById('loading').style.display = 'none';
+  document.getElementById('hud').style.display = 'block';
+  document.getElementById('controls').style.display = 'block';
+  document.getElementById('timeline').max = flightData.duration;
+
+  // Renderer
+  const canvas = document.getElementById('c');
+  renderer = new THREE.WebGLRenderer({ canvas, antialias: true });
+  renderer.setSize(window.innerWidth, window.innerHeight);
+  renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+  renderer.shadowMap.enabled = true;
+  renderer.toneMapping = THREE.ACESFilmicToneMapping;
+  renderer.toneMappingExposure = 1.2;
+
+  // Scene
+  scene = new THREE.Scene();
+  scene.background = new THREE.Color(0x87CEEB);
+  scene.fog = new THREE.FogExp2(0x87CEEB, 0.000008);
+
+  // Camera
+  camera = new THREE.PerspectiveCamera(60, window.innerWidth / window.innerHeight, 1, 500000);
+  camera.position.set(0, 500, 800);
+
+  // Controls (for free camera mode)
+  controls = new OrbitControls(camera, canvas);
+  controls.enableDamping = true;
+  controls.dampingFactor = 0.05;
+  controls.enabled = false;
+
+  // Lights
+  const sun = new THREE.DirectionalLight(0xfff4e6, 2.0);
+  sun.position.set(10000, 20000, 5000);
+  sun.castShadow = true;
+  scene.add(sun);
+  scene.add(new THREE.AmbientLight(0x6688aa, 0.6));
+  scene.add(new THREE.HemisphereLight(0x87CEEB, 0x445522, 0.5));
+
+  // Ground
+  const groundGeo = new THREE.PlaneGeometry(200000, 200000);
+  const groundMat = new THREE.MeshLambertMaterial({ color: 0x3a6b35 });
+  groundMesh = new THREE.Mesh(groundGeo, groundMat);
+  groundMesh.rotation.x = -Math.PI / 2;
+  groundMesh.receiveShadow = true;
+  scene.add(groundMesh);
+
+  const grid = new THREE.GridHelper(100000, 100, 0x555555, 0x333333);
+  grid.position.y = 1;
+  scene.add(grid);
+
+  // Runways
+  addRunway(SN65.x, SN65.z, 4, 0x444444);
+  addRunway(KHUT.x, KHUT.z, 314, 0x555555);
+
+  // Aircraft
+  aircraft = new THREE.Group();
+  scene.add(aircraft);
+  loadAircraftModel();
+
+  // Flight trail
+  const maxTrailPoints = 10000;
+  trailPositions = new Float32Array(maxTrailPoints * 3);
+  trailGeo = new THREE.BufferGeometry();
+  trailGeo.setAttribute('position', new THREE.BufferAttribute(trailPositions, 3));
+  trailGeo.setDrawRange(0, 0);
+  trail = new THREE.Line(trailGeo,
+    new THREE.LineBasicMaterial({ color: 0x00ff88, transparent: true, opacity: 0.6 }));
+  scene.add(trail);
+
+  // Route line
+  const routeGeo = new THREE.BufferGeometry().setFromPoints([
+    new THREE.Vector3(SN65.x, SN65.y + 50, SN65.z),
+    new THREE.Vector3(KHUT.x, KHUT.y + 50, KHUT.z)
+  ]);
+  const routeLine = new THREE.Line(routeGeo,
+    new THREE.LineDashedMaterial({ color: 0xffaa00, dashSize: 500, gapSize: 300, transparent: true, opacity: 0.4 }));
+  routeLine.computeLineDistances();
+  scene.add(routeLine);
+
+  window.addEventListener('resize', onResize);
+  animate();
+}
+
+function addRunway(x, z, heading, color) {
+  const len = 3000 * FT2M, wid = 60 * FT2M;
+  const geo = new THREE.PlaneGeometry(wid, len);
+  const mesh = new THREE.Mesh(geo, new THREE.MeshLambertMaterial({ color }));
+  mesh.rotation.x = -Math.PI / 2;
+  mesh.rotation.z = -THREE.MathUtils.degToRad(heading);
+  mesh.position.set(x, 2, z);
+  scene.add(mesh);
+}
+
+function createFallbackAircraft() {
+  const g = new THREE.Group();
+  g.add(new THREE.Mesh(new THREE.CylinderGeometry(1.5, 1, 12, 8),
+    new THREE.MeshPhongMaterial({ color: 0xeeeeee })));
+  g.children[0].rotation.z = Math.PI / 2;
+  const wing = new THREE.Mesh(new THREE.BoxGeometry(1, 0.2, 18),
+    new THREE.MeshPhongMaterial({ color: 0xdddddd }));
+  wing.position.x = -1;
+  g.add(wing);
+  return g;
+}
+
+function loadAircraftModel() {
+  const loader = new GLTFLoader();
+  loader.load('../assets/aircraft/Cessna172.gltf', (gltf) => {
+    const model = gltf.scene;
+    const SCALE = 14.5;
+    model.scale.set(SCALE, SCALE, SCALE);
+
+    // Use a pivot to orient the GLTF model into body-frame alignment.
+    // After the heading-fixed quaternion, body axes are:
+    //   +X = forward (nose),  +Y = up,  +Z = right wing
+    // GLTF model axes (from Open CASCADE):
+    //   +Y = nose,  ±X = wings,  -Z = belly
+    // Rotation: model_Y->+X, model_X->-Z, model_-Z->-Y
+    //   = Rx(-90deg) * Rz(-90deg)
+    const pivot = new THREE.Group();
+    pivot.quaternion.set(-0.5, -0.5, -0.5, 0.5); // (x,y,z,w)
+
+    // Center within pivot
+    model.updateMatrixWorld(true);
+    const box = new THREE.Box3().setFromObject(model);
+    const c = box.getCenter(new THREE.Vector3());
+    model.position.set(-c.x, -c.y, -c.z);
+
+    pivot.add(model);
+    aircraft.add(pivot);
+    gltfLoaded = true;
+    console.log('Cessna 172 loaded, bbox:',
+      box.min.toArray().map(v=>v.toFixed(1)),
+      box.max.toArray().map(v=>v.toFixed(1)));
+  }, undefined, (err) => {
+    console.warn('GLTF failed:', err);
+    aircraft.add(createFallbackAircraft());
+  });
+}
+
+// ---- Frame interpolation ---------------------------------------------------
+function getFrameAtTime(t) {
+  if (!frames || frames.length === 0) return null;
+  const dt = flightData.duration / frames.length;
+  let idx = Math.floor(t / dt);
+  idx = Math.max(0, Math.min(idx, frames.length - 2));
+  const f0 = frames[idx], f1 = frames[idx + 1] || f0;
+  const a = Math.max(0, Math.min(1, (t - f0.t) / ((f1.t - f0.t) || 1)));
+  const lerp = (a0, a1) => a0 + (a1 - a0) * a;
+  return {
+    px: lerp(f0.px, f1.px), py: lerp(f0.py, f1.py), pz: lerp(f0.pz, f1.pz),
+    qw: lerp(f0.qw, f1.qw), qx: lerp(f0.qx, f1.qx),
+    qy: lerp(f0.qy, f1.qy), qz: lerp(f0.qz, f1.qz),
+    cx: lerp(f0.cx||0, f1.cx||0), cy: lerp(f0.cy||0, f1.cy||0),
+    cz: lerp(f0.cz||0, f1.cz||0),
+    crx: lerp(f0.crx||0, f1.crx||0), cry: lerp(f0.cry||0, f1.cry||0),
+    t: lerp(f0.t, f1.t), idx
+  };
+}
+
+function getPhase(t) {
+  if (t < 10) return 'GROUND_ROLL';
+  if (t < 25) return 'ROTATION';
+  if (t < 50) return 'INITIAL_CLIMB';
+  if (t < 200) return 'CLIMB';
+  if (t < 300) return 'TRANSITION_CRUISE';
+  if (t < 1400) return 'CRUISE';
+  if (t < 1500) return 'DESCENT_INIT';
+  if (t < 1650) return 'DESCENT';
+  if (t < 1720) return 'APPROACH';
+  if (t < 1780) return 'FINAL_APPROACH';
+  if (t < 1790) return 'FLARE';
+  if (t < 1795) return 'ROLLOUT';
+  return 'LANDED';
+}
+
+// ---- Animation loop --------------------------------------------------------
+let trailCount = 0, lastTrailTime = -1, lastClock = 0;
+
+function animate() {
+  requestAnimationFrame(animate);
+  const now = performance.now() / 1000;
+  const dt = Math.min(now - lastClock, 0.1);
+  lastClock = now;
+
+  if (playing) {
+    currentTime += dt * speed;
+    if (currentTime > flightData.duration) {
+      currentTime = 0; trailCount = 0; trailGeo.setDrawRange(0, 0);
+    }
+  }
+
+  const f = getFrameAtTime(currentTime);
+  if (!f) return;
+
+  // Position
+  aircraft.position.set(f.px, f.py, f.pz);
+
+  // Orientation — decompose, fix heading, recompose
+  const qFixed = fixQuaternion(f.qx, f.qy, f.qz, f.qw);
+  aircraft.quaternion.copy(qFixed);
+
+  // Trail
+  if (currentTime - lastTrailTime > 2.0 && trailCount < trailPositions.length / 3) {
+    trailPositions[trailCount * 3] = f.px;
+    trailPositions[trailCount * 3 + 1] = f.py;
+    trailPositions[trailCount * 3 + 2] = f.pz;
+    trailCount++;
+    trailGeo.attributes.position.needsUpdate = true;
+    trailGeo.setDrawRange(0, trailCount);
+    lastTrailTime = currentTime;
+  }
+
+  updateCamera(f);
+  updateHUD(f);
+  document.getElementById('timeline').value = currentTime;
+
+  if (cameraMode === 'free') controls.update();
+  renderer.render(scene, camera);
+}
+
+function updateCamera(f) {
+  const pos = new THREE.Vector3(f.px, f.py, f.pz);
+  if (cameraMode === 'chase') {
+    camera.position.set(f.cx, f.cy, f.cz);
+    camera.lookAt(pos);
+  } else if (cameraMode === 'tower') {
+    camera.position.set(SN65.x + 100, SN65.y + 30, SN65.z + 100);
+    camera.lookAt(pos);
+  } else if (cameraMode === 'top') {
+    camera.position.set(f.px, f.py + 2000, f.pz);
+    camera.lookAt(pos);
+  }
+}
+
+function updateHUD(f) {
+  const mins = Math.floor(f.t / 60), secs = Math.floor(f.t % 60);
+  document.getElementById('h-time').textContent =
+    `${mins}:${secs.toString().padStart(2, '0')}`;
+  document.getElementById('h-alt').textContent =
+    `${Math.round(f.py / FT2M)} ft`;
+
+  // Speed estimate
+  const dx = f.px - prevPos.x, dy = f.py - prevPos.y, dz = f.pz - prevPos.z;
+  const dist = Math.sqrt(dx*dx + dy*dy + dz*dz);
+  const spdKts = (dist / (0.5 * speed)) * 1.94384;
+  document.getElementById('h-spd').textContent =
+    `${Math.round(Math.min(spdKts, 200))} kts`;
+  prevPos.set(f.px, f.py, f.pz);
+
+  // Heading from corrected quaternion
+  const qH = fixQuaternion(f.qx, f.qy, f.qz, f.qw);
+  const fwd = new THREE.Vector3(1, 0, 0).applyQuaternion(qH);
+  let hdg = THREE.MathUtils.radToDeg(Math.atan2(fwd.x, -fwd.z));
+  if (hdg < 0) hdg += 360;
+  document.getElementById('h-hdg').textContent =
+    `${Math.round(hdg).toString().padStart(3, '0')}`;
+
+  const dKHUT = Math.sqrt((f.px - KHUT.x)**2 + (f.pz - KHUT.z)**2);
+  document.getElementById('h-dist').textContent = `${(dKHUT / 1852).toFixed(1)} nm`;
+  document.getElementById('h-phase').textContent = getPhase(f.t);
+
+  const tM = Math.floor(flightData.duration / 60);
+  const tS = Math.floor(flightData.duration % 60);
+  document.getElementById('time-label').textContent =
+    `${mins}:${secs.toString().padStart(2,'0')} / ${tM}:${tS.toString().padStart(2,'0')}  [${speed}x]`;
+}
+
+function onResize() {
+  camera.aspect = window.innerWidth / window.innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(window.innerWidth, window.innerHeight);
+}
+
+// ---- Controls ---------------------------------------------------------------
+window.togglePlay = () => {
+  playing = !playing;
+  document.getElementById('btn-play').textContent = playing ? 'Pause' : 'Play';
+  document.getElementById('btn-play').classList.toggle('active', playing);
+};
+window.setSpeed = (s) => {
+  speed = s;
+  document.querySelectorAll('#controls button').forEach(b => {
+    if (b.textContent === s + 'x') b.classList.add('active');
+    else if (['1x','4x','16x','64x'].includes(b.textContent)) b.classList.remove('active');
+  });
+};
+window.setCamera = (mode) => {
+  cameraMode = mode;
+  controls.enabled = (mode === 'free');
+  if (mode === 'free') controls.target.copy(aircraft.position);
+  ['chase','tower','top','free'].forEach(m => {
+    const btn = document.getElementById('btn-' + m);
+    if (btn) btn.classList.toggle('active', m === mode);
+  });
+  document.getElementById('h-cam').textContent =
+    mode.charAt(0).toUpperCase() + mode.slice(1);
+};
+window.scrub = (val) => {
+  currentTime = parseFloat(val);
+  trailCount = 0; trailGeo.setDrawRange(0, 0); lastTrailTime = -1;
+};
+
+init();
+</script>
+</body>
+</html>

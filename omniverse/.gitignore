@@ -1,0 +1,11 @@
+# Generated scene and animation files
+*.usd
+*.usda
+*.usdc
+*.usdz
+assets/environments/kansas_terrain.png
+assets/environments/*.hdr
+assets/aircraft/Cessna172.*
+cesium_proxy.log
+__pycache__/
+*.pyc

@@ -818,6 +818,10 @@ AIDA/
 
 ---
 
+## Omniverse Flight Viewer
+
+- [`omniverse/`](omniverse/README.md): an NVIDIA Omniverse Kit extension (`aida.flight`) that flies a Cessna 172 from SN65 to KHUT with 6-DOF dynamics, a cross-country controller, and a HUD, plus USD scene and animation baking scripts and a browser flight viewer.
+
 ## License
 
 Internal research project - Kushal Koirala
